@@ -177,6 +177,39 @@ else:
 def get_swiss_now():
     return datetime.now(ZoneInfo("Europe/Zurich")).replace(tzinfo=None)
 
+# --- PLAYOFF & PHASE HELPER ---
+def get_phase_for_week(week_num):
+    if week_num <= 18:
+        return "Regular Season"
+    elif week_num <= 21:
+        return "Playoffs"
+    else:
+        return "Super Bowl"
+
+def get_round_label(week_num):
+    if week_num <= 18:
+        return f"Regular Season — Woche {week_num}"
+    elif week_num == 19:
+        return "Playoffs: Wild Card Round (Woche 19)"
+    elif week_num == 20:
+        return "Playoffs: Divisional Round (Woche 20)"
+    elif week_num == 21:
+        return "Playoffs: Conference Finals (Woche 21)"
+    else:
+        return "Super Bowl LXI (Woche 22)"
+
+def get_espn_params(week_num):
+    if week_num <= 18:
+        return 2, week_num
+    elif week_num == 19:
+        return 3, 1  # Wild Card Round
+    elif week_num == 20:
+        return 3, 2  # Divisional Round
+    elif week_num == 21:
+        return 3, 3  # Conference Finals
+    else:
+        return 3, 5  # Super Bowl LXI (überspringt Pro Bowl Woche 4)
+
 # --- OFFIZIELLE NFL TEAM FARBEN ---
 TEAM_COLORS = {
     "ARI": "#97233F", "ATL": "#A71930", "BAL": "#241773", "BUF": "#00338D",
@@ -316,14 +349,15 @@ def get_current_nfl_week():
         return 1
     days_diff = (now - week1_switch).days
     calc_week = 2 + (days_diff // 7)
-    return min(max(calc_week, 1), 18)
+    return min(max(calc_week, 1), 22)
 
 current_default_week = get_current_nfl_week()
 
 @st.cache_data(ttl=300)
-def get_nfl_games(week_num=1, season_type=2):
+def get_nfl_games(week_num=1):
     season_year = 2026
-    url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={season_year}&week={week_num}&seasontype={season_type}"
+    season_type, api_week = get_espn_params(week_num)
+    url = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={season_year}&week={api_week}&seasontype={season_type}"
     try:
         res = requests.get(url, timeout=5).json()
         games = []
@@ -490,7 +524,7 @@ def get_cumulative_scores(target_week):
     
     for w in range(1, target_week + 1):
         w_games = get_nfl_games(week_num=w)
-        w_phase = "Regular Season" if w <= 18 else "Playoffs"
+        w_phase = get_phase_for_week(w)
         w_scores, w_hits = calculate_scores(w_games, phase=w_phase, week_num=w, include_bonus=False)
         for u in MITSPIELER: total_scores[u] += w_scores[u]
         if w == target_week: current_week_hits = w_hits
@@ -510,7 +544,7 @@ def get_cumulative_scores(target_week):
 # --- HELPER: AUTOMATISCHE DATEN-ANALYSE FÜR DEN ZEITUNGS-BERICHT ---
 def get_weekly_newspaper_data(week_num, tipps_db, sleeper_data, comments_db, hosts_db, scores):
     w_games = get_nfl_games(week_num=week_num)
-    w_scores, w_hits = calculate_scores(w_games, phase="Regular Season" if week_num <= 18 else "Playoffs", week_num=week_num, include_bonus=False)
+    w_scores, w_hits = calculate_scores(w_games, phase=get_phase_for_week(week_num), week_num=week_num, include_bonus=False)
     
     sorted_weekly = sorted(w_scores.items(), key=lambda x: x[1], reverse=True)
     weekly_winner = sorted_weekly[0][0] if sorted_weekly else "N/A"
@@ -757,20 +791,28 @@ with st.container():
 
 c1, c2, c3 = st.columns([1, 2, 1])
 with c2:
-    woche = st.slider("Woche / Spieltag auswählen", min_value=1, max_value=18, value=current_default_week)
-    phase_choice = "Regular Season" if woche <= 18 else "Playoffs"
+    woche = st.slider("Woche / Playoff-Runde auswählen (1–18 Regular Season | 19–22 Playoffs)", min_value=1, max_value=22, value=current_default_week)
+    phase_choice = get_phase_for_week(woche)
+    round_label = get_round_label(woche)
+    st.markdown(f"<div style='text-align:center; font-weight:800; color:#38bdf8; font-size:1.05rem; margin-bottom:10px;'>📅 Aktive Auswahl: {round_label}</div>", unsafe_allow_html=True)
 
-nfl_games = get_nfl_games(week_num=woche, season_type=2)
+nfl_games = get_nfl_games(week_num=woche)
 scores, hits = get_cumulative_scores(woche)
 
+# --- JOKER-BERECHTIGUNG (INKL. PUNKTGELEICHHEIT AUF DEM ZWEITLETZTEN PLATZ) ---
 sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-bottom_two = [sorted_scores[-1][0], sorted_scores[-2][0]] if (len(sorted_scores) >= 2 and woche > 1) else []
+if len(sorted_scores) >= 2 and woche > 1:
+    joker_cutoff_score = sorted_scores[-2][1]
+    bottom_two = [u for u, s in sorted_scores if s <= joker_cutoff_score]
+else:
+    bottom_two = []
 
 now = get_swiss_now()
 week1_deadline = datetime(2026, 9, 10, 12, 0, 0)
 bonus_deadline = datetime(2026, 9, 10, 12, 0, 0)
 week3_extended_deadline = datetime(2026, 9, 24, 21, 0, 0)
 week11_extended_deadline = datetime(2026, 11, 19, 20, 0, 0)
+superbowl_deadline = datetime(2027, 2, 11, 12, 0, 0)
 
 # --- GLOBALE DEADLINE SPERRE & SICHTBARKEIT ---
 if woche < current_default_week: is_after_thursday_noon = True
@@ -779,6 +821,7 @@ else:
     if woche == 1: is_after_thursday_noon = now >= week1_deadline
     elif woche == 3: is_after_thursday_noon = now >= week3_extended_deadline
     elif woche == 11: is_after_thursday_noon = now >= week11_extended_deadline
+    elif woche == 22: is_after_thursday_noon = now >= superbowl_deadline
     else: is_after_thursday_noon = (now.weekday() == 3 and now.hour >= 12) or (now.weekday() > 3)
 
 is_tippen_locked_for_active_user = is_after_thursday_noon
@@ -803,7 +846,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12 = st.t
 with tab1:
     if st.session_state["logged_user"] == "Pädu":
         st.markdown("<div class='admin-box'>", unsafe_allow_html=True)
-        st.markdown(f"### 👑 Admin-Kontrollzentrum (Woche {woche})")
+        st.markdown(f"### 👑 Admin-Kontrollzentrum ({round_label})")
         game_ids_wk = [g['id'] for g in nfl_games]
         total_games_wk = len(game_ids_wk)
         missing_users, done_users = [], []
@@ -826,30 +869,40 @@ with tab1:
             st.write("📲 **Gruppe benachrichtigen / erinnern:**")
             if missing_users:
                 missing_str = ", ".join(missing_users)
-                msg = f"Hallo Leute! 🏈 Kurze Erinnerung für Woche {woche}: Folgende Spieler müssen noch tippen: {missing_str}. Deadline ist heute um 20:00 Uhr!"
+                deadline_txt = "Donnerstag, 11.02. um 12:00 Uhr" if woche == 22 else "Donnerstag um 12:00 Uhr"
+                msg = f"Hallo Leute! 🏈 Kurze Erinnerung für {round_label}: Folgende Spieler müssen noch tippen: {missing_str}. Deadline ist {deadline_txt}!"
                 encoded_msg = urllib.parse.quote(msg)
                 st.markdown(f'<a href="https://api.whatsapp.com/send?text={encoded_msg}" target="_blank"><button style="background-color:#25D366; color:white; border:none; padding:10px 15px; border-radius:8px; font-weight:bold; cursor:pointer;">💬 WhatsApp-Erinnerung senden</button></a>', unsafe_allow_html=True)
-            else: st.success("🎉 Genial! Alle 8 Mitspieler haben für Woche " + str(woche) + " vollständig getippt!")
+            else: st.success(f"🎉 Genial! Alle 8 Mitspieler haben für {round_label} vollständig getippt!")
         st.markdown("</div>", unsafe_allow_html=True)
 
     if not st.session_state["logged_user"]: st.warning("🔑 Bitte logge dich oben ein, um deine Tipps abzugeben.")
     else:
         active_user = st.session_state["logged_user"]
-        st.subheader(f"Tipps abgeben für {active_user} (Woche {woche})")
+        st.subheader(f"Tipps abgeben für {active_user} — {round_label}")
         
         if is_tippen_locked_for_active_user:
-            st.error(f"🚨 Die Tippabgabe für Woche {woche} ist GESPERRT!")
+            st.error(f"🚨 Die Tippabgabe für {round_label} ist GESPERRT!")
         else:
-            if woche == 1: st.info("⏳ Tippabgabe für Woche 1 offen! Frist: **Donnerstag, 10.09.2026 um 12:00 Uhr**.")
-            elif woche == 3: st.info("⏳ **Ausnahme für Woche 3:** Tippabgabe verlängert bis **heute Donnerstag, 24.09. um 21:00 Uhr**!")
-            elif woche == 11: st.info("⏳ **Ausnahme für Woche 11:** Tippabgabe für alle verlängert bis **heute Donnerstag, 19.11. um 20:00 Uhr**!")
-            else: st.info(f"⏳ Tippabgabe offen! Deadline für Woche {woche}: Dieser Donnerstag um 12:00 Uhr mittags.")
+            if woche == 1:
+                st.info("⏳ Tippabgabe für Woche 1 offen! Frist: **Donnerstag, 10.09.2026 um 12:00 Uhr**.")
+            elif woche == 3:
+                st.info("⏳ **Ausnahme für Woche 3:** Tippabgabe verlängert bis **heute Donnerstag, 24.09. um 21:00 Uhr**!")
+            elif woche == 11:
+                st.info("⏳ **Ausnahme für Woche 11:** Tippabgabe für alle verlängert bis **heute Donnerstag, 19.11. um 20:00 Uhr**!")
+            elif 19 <= woche <= 21:
+                st.info(f"🔥 **PLAYOFF-MODUS ({round_label}):** Alle Tipps zählen **DOPPELT** (**10 Punkte** pro richtigem Tipp | **20 Punkte** mit Catch-Up Joker)! Deadline: **Donnerstag um 12:00 Uhr**.")
+            elif woche == 22:
+                st.info("🏆 **SUPER BOWL LXI FINALE:** Der Final-Tipp zählt **DREIFACH** (**15 Punkte** für den richtigen Tipp | **30 Punkte** mit Catch-Up Joker)! Deadline: **Donnerstag, 11.02.2027 um 12:00 Uhr**.")
+            else:
+                st.info(f"⏳ Tippabgabe offen! Deadline für Woche {woche}: Dieser Donnerstag um 12:00 Uhr mittags.")
 
         user_existing_tipps = tipps_db.get(active_user, {})
         new_tipps = user_existing_tipps.copy()
         selected_joker_game = None
         if active_user in bottom_two and woche > 1:
-            st.warning("🃏 **Catch-Up Joker verfügbar!** Da du auf den hinteren Plätzen liegst, kannst du für EIN Spiel 2x Punkte aktivieren.")
+            joker_pts_hint = "20 Punkte" if 19 <= woche <= 21 else ("30 Punkte" if woche == 22 else "10 Punkte")
+            st.warning(f"🃏 **Catch-Up Joker verfügbar!** Da du auf den hinteren Plätzen liegst (inkl. Punktgleichheit), kannst du für EIN Spiel **2x Punkte ({joker_pts_hint})** aktivieren.")
             joker_options = {"Kein Joker": None}
             for g in nfl_games: joker_options[g['matchup']] = g['id']
             current_joker = joker_db.get(active_user, {}).get(str(woche))
@@ -881,11 +934,15 @@ with tab1:
                         if active_user not in joker_db: joker_db[active_user] = {}
                         joker_db[active_user][str(woche)] = selected_joker_game
                     if save_db(tipps_db, bonus_db, bonus_results, joker_db, comments_db, hosts_db, playoff_db):
-                        st.success(f"✅ **Tipps für {active_user} (Woche {woche}) gespeichert!**")
+                        st.success(f"✅ **Tipps für {active_user} ({round_label}) gespeichert!**")
                         st.toast("Tipps erfolgreich gespeichert!", icon="🏈")
 
 with tab2:
-    st.subheader(f"Gesamtwertung — Stand Woche {woche}")
+    st.subheader(f"Gesamtwertung — Stand {round_label}")
+    if 19 <= woche <= 21:
+        st.info("🔥 **Playoff-Wertung aktiv:** Richtige Tipps zählen **10 Punkte** (mit Joker **20 Punkte**).")
+    elif woche == 22:
+        st.info("🏆 **Super-Bowl-Wertung aktiv:** Richtige Tipps zählen **15 Punkte** (mit Joker **30 Punkte**).")
     for rank, (user, score) in enumerate(sorted_scores, 1):
         badge = "🥇" if rank == 1 else ("🥈" if rank == 2 else ("🥉" if rank == 3 else f"#{rank}"))
         fire = " 🔥 ON FIRE (+10 Bonus!)" if hits[user] >= 6 else ""
@@ -893,7 +950,7 @@ with tab2:
         st.markdown(f"""<div class='leaderboard-card'><div><span style='font-size: 1.3rem; font-weight: bold;'>{badge} {user}</span><span style='color: #4ade80; font-weight: bold; margin-left: 10px;'>{fire}</span><span style='color: #f59e0b; font-weight: bold; margin-left: 10px;'>{joker_badge}</span></div><div style='font-size: 1.5rem; font-weight: 800; color: #38bdf8;'>{score} <span style='font-size: 0.9rem; color: #cbd5e1;'>Pkt</span></div></div>""", unsafe_allow_html=True)
 
 with tab3:
-    st.subheader(f"Tipp-Vergleich aller 8 Mitspieler")
+    st.subheader(f"Tipp-Vergleich aller 8 Mitspieler ({round_label})")
     def style_team_colors(val):
         clean_val = str(val).replace(" 🃏 2x", "").strip()
         bg_color = TEAM_COLORS.get(clean_val, "#334155")
@@ -905,7 +962,8 @@ with tab3:
     if not is_after_thursday_noon:
         if woche == 3: st.warning("🔒 Die echten Tipps für Woche 3 werden heute um **21:00 Uhr** freigeschaltet!")
         elif woche == 11: st.warning("🔒 Die echten Tipps für Woche 11 werden heute um **20:00 Uhr** freigeschaltet!")
-        else: st.warning("🔒 Die echten Tipps für diese Woche werden erst am **Donnerstag um 12:00 Uhr** freigeschaltet!")
+        elif woche == 22: st.warning("🔒 Die echten Tipps für den **Super Bowl LXI** werden am **Donnerstag, 11.02.2027 um 12:00 Uhr** freigeschaltet!")
+        else: st.warning(f"🔒 Die echten Tipps für **{round_label}** werden erst am **Donnerstag um 12:00 Uhr** freigeschaltet!")
     else:
         if not nfl_games: st.info("Keine Spiele gefunden.")
         else:
@@ -922,16 +980,17 @@ with tab3:
             st.dataframe(styled_real_df, use_container_width=True)
 
 with tab4:
-    st.subheader(f"🚨 RedZone Live Center — Spieltag {woche}")
+    st.subheader(f"🚨 RedZone Live Center — {round_label}")
     live_scores = scores.copy()
     live_games_count = 0
+    phase_mult = 1 if woche <= 18 else (2 if woche <= 21 else 3)
     for g in nfl_games:
         if g['in_progress'] and g['leading_abbr']:
             live_games_count += 1
             for u in MITSPIELER:
                 if tipps_db.get(u, {}).get(g['id']) == g['leading_abbr']:
                     j_mult = 2 if joker_db.get(u, {}).get(str(woche)) == g['id'] else 1
-                    live_scores[u] += 5 * j_mult
+                    live_scores[u] += 5 * phase_mult * j_mult
 
     if live_games_count > 0: st.error(f"🔴 **LIVE IN PROGRESS:** {live_games_count} Spiel(e) laufen aktuell!")
     else: st.info("ℹ️ Aktuell laufen keine Live-Spiele.")
@@ -959,7 +1018,7 @@ with tab5:
     with col_p2: p2 = st.selectbox("Spieler 2:", MITSPIELER, index=1)
     if p1 != p2:
         diff_count = 0
-        st.markdown(f"**Vergleich für Woche {woche}:**")
+        st.markdown(f"**Vergleich für {round_label}:**")
         for g in nfl_games:
             t1 = tipps_db.get(p1, {}).get(g['id'], "-")
             t2 = tipps_db.get(p2, {}).get(g['id'], "-")
@@ -972,7 +1031,7 @@ with tab5:
     st.markdown("---")
     st.subheader("💬 Trash Talk Pinnwand")
     w_comments = comments_db.get(str(woche), [])
-    if not w_comments: st.info("Noch keine Sprüche für diese Woche vorhanden.")
+    if not w_comments: st.info("Noch keine Sprüche für diese Runde vorhanden.")
     else:
         for c in w_comments:
             st.markdown(f"<div class='chat-bubble'><b>{c['user']}:</b> {c['text']} <span style='font-size:0.75rem; color:#94a3b8;'>({c['time']})</span></div>", unsafe_allow_html=True)
@@ -1025,8 +1084,8 @@ with tab6:
                     st.rerun()
 
 with tab7:
-    st.subheader(f"🏈 NFL Game Center — Woche {woche}")
-    if not nfl_games: st.info("Keine Begegnungen für diese Woche gefunden.")
+    st.subheader(f"🏈 NFL Game Center — {round_label}")
+    if not nfl_games: st.info("Keine Begegnungen für diese Runde gefunden.")
     else:
         col_a, col_b = st.columns(2)
         for idx, g in enumerate(nfl_games):
@@ -1042,11 +1101,12 @@ with tab8:
     history_data = {u: [0] for u in MITSPIELER}
     for w in range(1, woche + 1):
         w_games = get_nfl_games(week_num=w)
-        w_scores, _ = calculate_scores(w_games, week_num=w, include_bonus=False)
+        w_scores, _ = calculate_scores(w_games, phase=get_phase_for_week(w), week_num=w, include_bonus=False)
         for u in MITSPIELER:
             prev = history_data[u][-1]
             history_data[u].append(prev + w_scores[u])
-    chart_df = pd.DataFrame(history_data, index=[f"Start"] + [f"Woche {i}" for i in range(1, woche + 1)])
+    labels = ["Start"] + [f"W{i}" if i <= 18 else (["WC", "DIV", "CONF", "SB"][i - 19]) for i in range(1, woche + 1)]
+    chart_df = pd.DataFrame(history_data, index=labels)
     st.line_chart(chart_df)
 
 with tab9:
@@ -1141,12 +1201,12 @@ with tab10:
 
 with tab11:
     st.subheader("🏈 Sleeper Fantasy Football Live Center")
-    sleeper_data, sleeper_err = fetch_sleeper_fantasy_data(SLEEPER_LEAGUE_ID, woche)
+    sleeper_data, sleeper_err = fetch_sleeper_fantasy_data(SLEEPER_LEAGUE_ID, min(woche, 18))
     if sleeper_err or not sleeper_data:
         st.error(f"⚠️ **Sleeper API Fehler:** {sleeper_err if sleeper_err else 'Keine Daten empfangen'}")
     else:
-        st.success(f"🏆 **{sleeper_data['league_name']}** (Saison {sleeper_data['season']}) — Spieltag {woche}")
-        st.markdown(f"### ⚔️ Matchups & Starters in Woche {woche}")
+        st.success(f"🏆 **{sleeper_data['league_name']}** (Saison {sleeper_data['season']}) — Spieltag {min(woche, 18)}")
+        st.markdown(f"### ⚔️ Matchups & Starters in Woche {min(woche, 18)}")
         if not sleeper_data['matchups']: st.info("Keine aktiven Matchups für diese Woche gefunden.")
         else:
             for idx, m in enumerate(sleeper_data['matchups']):
@@ -1182,20 +1242,20 @@ with tab11:
 
 # --- TAB 12: BENCHFIELD-PAPER (DYNAMISCHER ZEITUNGS-BERICHT MIT EXKLUSIVEM PDF DOWNLOAD) ---
 with tab12:
-    st.subheader(f"🎙️ KI-Liga-Reporter — „Benchfield-Paper“ (Woche {woche})")
+    st.subheader(f"🎙️ KI-Liga-Reporter — „Benchfield-Paper“ ({round_label})")
     
-    sleeper_data_current, _ = fetch_sleeper_fantasy_data(SLEEPER_LEAGUE_ID, woche)
+    sleeper_data_current, _ = fetch_sleeper_fantasy_data(SLEEPER_LEAGUE_ID, min(woche, 18))
     paper_stats = get_weekly_newspaper_data(woche, tipps_db, sleeper_data_current, comments_db, hosts_db, scores)
 
     paper_preview_html = (
         f"<div class='paper-box'>"
         f"<h1 style='text-align: center; margin: 0; font-size: 2.2rem; color: #0f172a;'>📰 BENCHFIELD-PAPER</h1>"
         f"<p style='text-align: center; font-weight: bold; color: #0284c7; margin-top: 5px; text-transform: uppercase;'>Offizielle Liga-Zeitung der NFL Tippspiel & Fantasy Runde</p>"
-        f"<p style='text-align: center; font-size: 0.85rem; color: #64748b;'>Ausgabe #{woche} | Saison 2026/27 | Chefredaktion: Pädu & Gemini AI</p>"
+        f"<p style='text-align: center; font-size: 0.85rem; color: #64748b;'>Ausgabe #{woche} ({round_label}) | Saison 2026/27 | Chefredaktion: Pädu & Gemini AI</p>"
         f"<hr style='border: 1px solid #0f172a; margin: 15px 0;'>"
         f"<h3 style='color: #0f172a; margin-top: 0;'>🏈 1. STORY DER WOCHE DER NFL</h3>"
-        f"<p style='color: #334155; line-height: 1.6;'><b>Spektakel, Touchdown-Feuerwerke und Drama in Woche {woche}!</b><br/>"
-        f"Der vergangene NFL-Spieltag der Woche {woche} geht als einer der intensivsten der bisherigen Saison in die Geschichte ein. Überraschungs-Siege der Underdogs brachten die Gruppenquoten ins Wanken und forderten echte Experten-Kenntnisse. Wer kühlen Kopf bewahrte, holte sich die entscheidenden Punkte für das Leaderboard.</p>"
+        f"<p style='color: #334155; line-height: 1.6;'><b>Spektakel, Touchdown-Feuerwerke und Drama in {round_label}!</b><br/>"
+        f"Der vergangene NFL-Spieltag ({round_label}) geht als einer der intensivsten der bisherigen Saison in die Geschichte ein. Überraschungs-Siege der Underdogs brachten die Gruppenquoten ins Wanken und forderten echte Experten-Kenntnisse. Wer kühlen Kopf bewahrte, holte sich die entscheidenden Punkte für das Leaderboard.</p>"
         f"<hr style='border: 1px dashed #cbd5e1; margin: 15px 0;'>"
         f"<div style='display: flex; justify-content: space-between; gap: 20px;'>"
         f"<div style='flex: 1; background: #f1f5f9; padding: 15px; border-radius: 8px; border: 1px solid #cbd5e1;'>"
@@ -1224,7 +1284,7 @@ with tab12:
     st.markdown("### 📥 Ausführliche Zeitung als 2-Seiten PDF herunterladen")
     
     if st.session_state.get("logged_user") == "Pädu":
-        st.success("👑 **Redaktions-Zugriff gewährt (Hallo Pädu!):** Du kannst die offizielle 2-Seiten-Zeitung für diese Woche jetzt generieren und herunterladen.")
+        st.success("👑 **Redaktions-Zugriff gewährt (Hallo Pädu!):** Du kannst die offizielle 2-Seiten-Zeitung für diese Runde jetzt generieren und herunterladen.")
         if REPORTLAB_AVAILABLE:
             pdf_bytes = generate_benchfield_pdf_bytes(week_num=woche, stats=paper_stats)
             st.download_button(
